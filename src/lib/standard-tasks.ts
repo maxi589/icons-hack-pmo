@@ -1,3 +1,4 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
 import type { Organization, Role, Stage } from "./pipeline";
 import { shiftDue } from "./tasks";
@@ -5,6 +6,7 @@ import { shiftDue } from "./tasks";
 // Standard-Aufgaben beim Wechsel auf „Zugesagt“ (Maxi, 16.10.: „passt so“). Frist = Tage ab dem Wechsel.
 // Zuständig ist die zuständige Person der Firma, sonst wer umstellt; der Bereich kommt aus dem Typ.
 // Hat eine Firma zwei Typen, gilt die Liste des ersten in ROLE_ORDER. Titel ändern = nur hier.
+// Die Funktionen nehmen optional einen eigenen Supabase-Client (MCP auf dem Server: Secret Key), sonst den aus dem Browser.
 // Direkt auf „Fix“ (= schon unterschrieben bzw. verbindlich) fällt die Vertrags-Aufgabe weg (contract).
 
 export const STANDARD_TASKS: Record<Role, { title: string; days: number; contract?: true }[]> = {
@@ -58,10 +60,10 @@ export const getsStandardTasks = (from: Stage, to: Stage) => (to === "zugesagt" 
  * Legt die fehlenden Standard-Aufgaben an (gleicher Titel an derselben Firma = schon da, nicht doppelt).
  * Liefert die neuen Aufgaben (für „Rückgängig“) oder null, wenn das Speichern nicht geklappt hat.
  */
-export async function addStandardTasks(org: Organization, to: Stage, today: string, meId: string | null) {
+export async function addStandardTasks(org: Pick<Organization, "id" | "roles" | "owner_id">, to: Stage, today: string, meId: string | null, client?: SupabaseClient) {
   const role = primaryRole(org);
   if (!role) return [];
-  const supabase = createClient();
+  const supabase = client ?? createClient();
   const { data: existing, error: readError } = await supabase.from("tasks").select("title").eq("organization_id", org.id);
   if (readError) return null;
   const have = new Set((existing ?? []).map((t) => t.title));
@@ -88,15 +90,15 @@ export type TaskRow = Record<string, unknown> & { id: string };
  * Ein einziger Befehl, der genau die gelöschten Zeilen vollständig zurückgibt (für „Rückgängig“ und fürs Zurückholen
  * mit gleicher ID, Kommentare bleiben verknüpft). null = hat nicht geklappt.
  */
-export async function removeOpenTasks(orgId: string) {
-  const { data, error } = await createClient().from("tasks").delete().eq("organization_id", orgId).neq("status", "erledigt").select("*");
+export async function removeOpenTasks(orgId: string, client?: SupabaseClient) {
+  const { data, error } = await (client ?? createClient()).from("tasks").delete().eq("organization_id", orgId).neq("status", "erledigt").select("*");
   return error ? null : ((data ?? []) as TaskRow[]);
 }
 
 /** Entfernte Aufgaben unverändert zurückholen; schon vorhandene IDs bleiben, wie sie sind. */
-export async function restoreTasks(rows: TaskRow[]) {
+export async function restoreTasks(rows: TaskRow[], client?: SupabaseClient) {
   if (!rows.length) return true;
-  const { error } = await createClient().from("tasks").upsert(rows, { onConflict: "id", ignoreDuplicates: true });
+  const { error } = await (client ?? createClient()).from("tasks").upsert(rows, { onConflict: "id", ignoreDuplicates: true });
   return !error;
 }
 
@@ -105,8 +107,8 @@ export async function restoreTasks(rows: TaskRow[]) {
  * vollständigen Zeilen, „tasks_restored“ danach). So kommen die Aufgaben zurück, wenn jemand eine versehentliche
  * Absage über die Stufe korrigiert statt mit „Rückgängig“ (Prüfer, 16.10.). null = Lesen hat nicht geklappt.
  */
-export async function lastRemovedTasks(orgId: string) {
-  const { data, error } = await createClient()
+export async function lastRemovedTasks(orgId: string, client?: SupabaseClient) {
+  const { data, error } = await (client ?? createClient())
     .from("activity")
     .select("action, data")
     .eq("target_type", "organization")

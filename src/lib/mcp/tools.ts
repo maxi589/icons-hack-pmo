@@ -1,13 +1,15 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { todayInVienna } from "@/lib/dates";
-import { viennaParts } from "@/lib/meetings";
+import { fromVienna, viennaParts } from "@/lib/meetings";
 import { searchAll } from "@/lib/search";
 import { ROLE_NAMES, TABS, shiftFollowUp, stageName, type Role, type Stage, type TabId } from "@/lib/pipeline";
+import { addStandardTasks, getsStandardTasks, lastRemovedTasks, removeOpenTasks, restoreTasks } from "@/lib/standard-tasks";
 
-// Werkzeuge des MCP-Servers (/api/mcp, docs/MCP.md). Lesen und Schreiben, nie löschen oder senden.
-// Daten über den Secret Key (Team-Daten, alle sehen alles wie in der App); private Termine anderer bleiben verborgen.
-// Jede Schreibaktion schreibt Verlauf mit actor = Person des Schlüssels und data.via = "mcp" („über KI“).
+// Werkzeuge des MCP-Servers (/api/mcp, docs/MCP.md). Der Agent darf alles, was das Team in der App darf (Maxi, 20.12.):
+// alle Stufen (mit denselben Standard-Aufgaben wie in der App), Firmen, Aufgaben, Termine und Meilensteine anlegen,
+// ändern und löschen. Daten über den Secret Key (Team-Daten, alle sehen alles wie in der App); private Termine
+// anderer bleiben verborgen. Jede Schreibaktion schreibt Verlauf mit actor = Person des Schlüssels und data.via = "mcp".
 
 export class InputError extends Error {}
 type Args = Record<string, unknown>;
@@ -129,12 +131,12 @@ function orgShort(o: Org, people: Person[]) {
   };
 }
 
-async function log(targetType: "organization" | "task", targetId: string, ctx: Ctx, action: string, data: Record<string, unknown> = {}) {
+async function log(targetType: "organization" | "task" | "meeting" | "milestone", targetId: string, ctx: Ctx, action: string, data: Record<string, unknown> = {}) {
   const { error } = await db().from("activity").insert({ target_type: targetType, target_id: targetId, actor_id: ctx.me.id, action, data: { ...data, ...VIA } });
   if (error) console.error("MCP Verlauf", error);
 }
 
-async function notifyAssignment(targetType: "organization" | "task", targetId: string, ctx: Ctx, recipient: string | null) {
+async function notifyAssignment(targetType: "organization" | "task" | "meeting", targetId: string, ctx: Ctx, recipient: string | null) {
   if (!recipient || recipient === ctx.me.id) return;
   await db().from("notifications").insert({ recipient_id: recipient, kind: "assignment", target_type: targetType, target_id: targetId, actor_id: ctx.me.id });
 }
@@ -329,6 +331,11 @@ const ORG_EDIT: Record<string, { col: keyof Org; label: string; log?: true }> = 
   uebernachtung: { col: "overnight", label: "Venue: Übernachtung möglich?" },
   preis: { col: "price", label: "Venue: Preis" },
   notizen: { col: "notes", label: "ersetzt die ganzen Notizen; zum Ergänzen lieber notiz_anhaengen" },
+  typ: { col: "roles", label: "Typ(en), mehrere mit Komma: track-partner, supporter, tech-partner, jury, venue", log: true },
+  kategorie: { col: "category", label: "Kategorie, z. B. Startup, Scale-up, Corporate, VC" },
+  bestehender_kontakt: { col: "existing_contact", label: "bestehende Beziehung, z. B. Talent Elevator, Coop" },
+  absagegrund: { col: "lost_reason", label: "Grund bei Abgesagt" },
+  betrag_euro: { col: "amount", label: "Betrag in Euro (Zahl); leer = entfernen", log: true },
 };
 
 function orgValue(key: string, v: unknown, people: Person[], ctx: Ctx): unknown {
@@ -340,6 +347,17 @@ function orgValue(key: string, v: unknown, people: Person[], ctx: Ctx): unknown 
   }
   if (key === "zustaendig") return personId(people, s, ctx);
   if (key === "nachfassen") return date(v, "nachfassen");
+  if (key === "typ") {
+    const roles = (s ?? "").split(",").map((x) => x.trim()).filter(Boolean).map((x) => ROLE_INPUT[x]);
+    if (!roles.length || roles.some((r) => !r)) throw new InputError(`typ: eines oder mehrere von ${Object.keys(ROLE_INPUT).join(", ")}`);
+    return [...new Set(roles)];
+  }
+  if (key === "betrag_euro") {
+    if (!s) return null;
+    const n = Number(s.replace(/[€\s.]/g, "").replace(",", "."));
+    if (!Number.isFinite(n) || n < 0) throw new InputError("betrag_euro: Zahl in Euro");
+    return n;
+  }
   if (key === "welle") {
     if (!s) return null;
     const n = Number(s);
@@ -357,7 +375,7 @@ const stamp = (ctx: Ctx) => {
 const appendNote = (notes: string | null, text: string, ctx: Ctx) => [notes?.trim(), `${stamp(ctx)}: ${text}`].filter(Boolean).join("\n");
 
 async function saveOrg(o: Org, patch: Partial<Org>, ctx: Ctx, people: Person[]) {
-  const changed = Object.entries(patch).filter(([k, v]) => (o as Record<string, unknown>)[k] !== v);
+  const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify((o as Record<string, unknown>)[k] ?? null) !== JSON.stringify(v ?? null));
   if (!changed.length) return [];
   const { data, error } = await db().from("organizations").update(Object.fromEntries(changed)).eq("id", o.id).select("id");
   if (error) throw error;
@@ -403,34 +421,82 @@ const write: Tool[] = [
   {
     name: "stufe_aendern",
     description:
-      "Stufe einer Firma setzen: recherche, kontaktiert oder im_gespraech. „kontaktiert“ nur, wenn die Person bestätigt hat, dass die Nachricht wirklich raus ist; ohne Nachfass-Datum wird es auf in 7 Tagen gesetzt. Zugesagt, Fix und Abgesagt nur in der App.",
+      "Stufe einer Firma setzen: recherche, kontaktiert, im_gespraech, zugesagt, fix oder abgesagt. Wirkt wie in der App: „kontaktiert“ ohne Nachfass-Datum setzt es auf in 7 Tagen; zugesagt/fix legt die Standard-Aufgaben an; abgesagt entfernt offene Aufgaben der Firma und nimmt das Nachfassen raus (kommen zurück, wenn die Absage zurückgenommen wird).",
     inputSchema: {
       type: "object",
       properties: {
         firma: FIRMA,
-        stufe: P.pick(["recherche", "kontaktiert", "im_gespraech"], "neue Stufe"),
+        stufe: P.pick(STAGE_IDS, "neue Stufe"),
+        absagegrund: P.text("optional bei abgesagt, z. B. „ausgelastet“"),
         notiz_anhaengen: P.text("optional: was passiert ist, z. B. „Anfrage per Mail an events@… raus“"),
       },
       required: ["firma", "stufe"],
     },
     run: async (a, ctx) => {
       const to = str(a.stufe) as Stage;
-      if (!["recherche", "kontaktiert", "im_gespraech"].includes(to)) throw new InputError("stufe: recherche, kontaktiert oder im_gespraech. Zugesagt, Fix und Abgesagt bitte in der App setzen.");
+      if (!STAGE_IDS.includes(to)) throw new InputError(`stufe: eine von ${STAGE_IDS.join(", ")}`);
       const [o, people] = await Promise.all([findOrg(a.firma), loadPeople()]);
-      if (o.stage === "zugesagt" || o.stage === "fix" || o.stage === "abgesagt") throw new InputError(`${o.name} steht auf ${stageName(o.stage)}. Das bitte in der App ändern (dort hängen Aufgaben dran).`);
+      const today = todayInVienna();
+      const from = o.stage;
       const add = str(a.notiz_anhaengen);
-      const follow = to === "kontaktiert" && !o.next_follow_up ? shiftFollowUp(null, todayInVienna(), 7) : null;
+      const reason = str(a.absagegrund);
+      const follow = to === "kontaktiert" && !o.next_follow_up ? shiftFollowUp(null, today, 7) : null;
       const patch: Partial<Org> = {};
-      if (o.stage !== to) patch.stage = to;
+      if (from !== to) patch.stage = to;
       if (follow) patch.next_follow_up = follow;
+      if (to === "abgesagt" && o.next_follow_up) patch.next_follow_up = null;
+      if (to === "abgesagt" && reason) patch.lost_reason = reason;
       if (add) patch.notes = appendNote(o.notes, add, ctx);
       if (!Object.keys(patch).length) return { firma: o.name, stufe: stageName(o.stage), geaendert: "nichts" };
       const { data, error } = await db().from("organizations").update(patch).eq("id", o.id).select("id");
       if (error) throw error;
       if (!data?.length) throw new Error("nicht gespeichert");
-      if (patch.stage) await log("organization", o.id, ctx, "stage_changed", { from: o.stage, to, ...(follow ? { follow } : {}) });
+      if (patch.stage) await log("organization", o.id, ctx, "stage_changed", { from, to, ...(follow ? { follow } : {}) });
       if (add) await log("organization", o.id, ctx, "updated", { field: "notes" });
-      return { firma: o.name, link: orgLink(o), stufe: `${stageName(o.stage)} → ${stageName(to)}`, nachfassen: follow ?? o.next_follow_up, zustaendig: nameOf(people, o.owner_id) };
+
+      // Aufgaben wie changeStage in pipeline.tsx: zurückholen, Standard-Aufgaben, offene entfernen
+      const aufgaben: Record<string, unknown> = {};
+      if (patch.stage) {
+        if (from === "abgesagt") {
+          const rows = await lastRemovedTasks(o.id, db());
+          if (rows?.length && (await restoreTasks(rows, db()))) {
+            await log("organization", o.id, ctx, "tasks_restored", { count: rows.length });
+            aufgaben.zurueckgeholt = rows.length;
+          }
+        }
+        if (getsStandardTasks(from, to)) {
+          const added = await addStandardTasks(o, to, today, ctx.me.id, db());
+          aufgaben.neu = added === null ? "Fehler beim Anlegen" : added.map((t) => t.title);
+        }
+        if (to === "abgesagt") {
+          const removed = await removeOpenTasks(o.id, db());
+          if (removed?.length) {
+            await log("organization", o.id, ctx, "tasks_removed", { tasks: removed });
+            aufgaben.entfernt = removed.map((t) => t.title);
+          }
+        }
+      }
+      return {
+        firma: o.name,
+        link: orgLink(o),
+        stufe: `${stageName(from)} → ${stageName(to)}`,
+        nachfassen: patch.next_follow_up !== undefined ? patch.next_follow_up : o.next_follow_up,
+        zustaendig: nameOf(people, o.owner_id),
+        ...(Object.keys(aufgaben).length ? { aufgaben } : {}),
+      };
+    },
+  },
+  {
+    name: "firma_loeschen",
+    description: "Firma endgültig aus der Pipeline löschen (Aufgaben und Termine bleiben, ohne Firma). Nur für Dubletten oder Fehleinträge; sonst lieber Stufe abgesagt.",
+    inputSchema: { type: "object", properties: { firma: FIRMA }, required: ["firma"] },
+    annotations: { destructiveHint: true },
+    run: async (a, ctx) => {
+      const o = await findOrg(a.firma);
+      const { error } = await db().from("organizations").delete().eq("id", o.id);
+      if (error) throw error;
+      await log("organization", o.id, ctx, "deleted", { name: o.name });
+      return { geloescht: o.name, id: o.id };
     },
   },
   {
@@ -543,6 +609,411 @@ const write: Tool[] = [
       return { aufgabe: t.title, status: "erledigt" };
     },
   },
+  {
+    name: "aufgabe_aendern",
+    description: "Aufgabe ändern: Titel, Beschreibung, Zuständig, Fällig, Status (offen, laeuft, erledigt), Firma oder Meilenstein. Nur übergebene Felder ändern sich.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: P.text("id der Aufgabe"),
+        titel: P.text("neuer Titel"),
+        beschreibung: P.text("neue Beschreibung; leer = entfernen"),
+        zustaendig: P.text("Name aus dem Team oder „ich“; leer = niemand"),
+        faellig: P.date("fällig am"),
+        status: P.pick(["offen", "laeuft", "erledigt"], "Status"),
+        firma: { ...FIRMA, description: "Firma, zu der die Aufgabe gehört; leer = keine" },
+        meilenstein: P.text("Meilenstein-Nummer, z. B. M4.1; leer = keiner"),
+      },
+      required: ["id"],
+    },
+    run: async (a, ctx) => {
+      const id = str(a.id);
+      const { data: t } = await db().from("tasks").select("*").eq("id", id).maybeSingle();
+      if (!t) throw new InputError(`Aufgabe ${id} nicht gefunden`);
+      const people = await loadPeople();
+      const patch: Record<string, unknown> = {};
+      if (a.titel !== undefined) {
+        if (!str(a.titel)) throw new InputError("titel darf nicht leer sein");
+        patch.title = str(a.titel);
+      }
+      if (a.beschreibung !== undefined) patch.description = str(a.beschreibung) || null;
+      if (a.zustaendig !== undefined) patch.assignee_id = personId(people, a.zustaendig, ctx);
+      if (a.faellig !== undefined) patch.due_date = date(a.faellig, "faellig");
+      if (a.status !== undefined) {
+        const s = str(a.status);
+        if (!["offen", "laeuft", "erledigt"].includes(s ?? "")) throw new InputError("status: offen, laeuft oder erledigt");
+        patch.status = s;
+        patch.done_at = s === "erledigt" ? (t.done_at ?? new Date().toISOString()) : null;
+      }
+      if (a.firma !== undefined) patch.organization_id = str(a.firma) ? (await findOrg(a.firma)).id : null;
+      if (a.meilenstein !== undefined) {
+        const m = str(a.meilenstein);
+        if (m) {
+          const { data: ms } = await db().from("milestones").select("id").eq("id", m).maybeSingle();
+          if (!ms) throw new InputError(`Meilenstein ${m} nicht gefunden (meilensteine_lesen)`);
+        }
+        patch.milestone_id = m || null;
+      }
+      const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify(t[k] ?? null) !== JSON.stringify(v ?? null));
+      if (!changed.length) return { aufgabe: t.title, geaendert: "nichts" };
+      const { error } = await db().from("tasks").update(Object.fromEntries(changed)).eq("id", t.id);
+      if (error) throw error;
+      for (const [k, v] of changed) {
+        if (k === "done_at") continue;
+        if (k === "status") await log("task", t.id, ctx, "status_changed", { from: t.status, to: v });
+        else await log("task", t.id, ctx, "updated", { field: k, from: t[k] ?? null, to: v ?? null });
+      }
+      if (patch.assignee_id && patch.assignee_id !== t.assignee_id) await notifyAssignment("task", t.id, ctx, patch.assignee_id as string);
+      return { aufgabe: (patch.title as string) ?? t.title, geaendert: changed.filter(([k]) => k !== "done_at").map(([k]) => k), link: `${APP_URL}/aufgaben?aufgabe=${t.id}` };
+    },
+  },
+  {
+    name: "aufgabe_loeschen",
+    description: "Aufgabe endgültig löschen (für Dubletten oder Überholtes; Erledigtes lieber abhaken).",
+    inputSchema: { type: "object", properties: { id: P.text("id der Aufgabe") }, required: ["id"] },
+    annotations: { destructiveHint: true },
+    run: async (a, ctx) => {
+      const id = str(a.id);
+      const { data, error } = await db().from("tasks").delete().eq("id", id).select("id, title");
+      if (error) throw error;
+      if (!data?.length) throw new InputError(`Aufgabe ${id} nicht gefunden`);
+      await log("task", data[0].id, ctx, "deleted", { title: data[0].title });
+      return { geloescht: data[0].title };
+    },
+  },
 ];
 
-export const TOOLS: Tool[] = [...read, ...write];
+// ------------------------------------------------------------------ Termine
+
+const MEETING_FIELDS = "id, title, starts_at, duration_min, location, meet_url, area_id, organization_id, attendees, agenda, goals, notes, private_for";
+type MeetingRow = { id: string; title: string; starts_at: string; duration_min: number; location: string | null; meet_url: string | null; area_id: string | null; organization_id: string | null; attendees: string[]; agenda: string; goals: string; notes: string; private_for: string | null };
+
+const TIME = /^([01]?\d|2[0-3]):[0-5]\d$/;
+function time(v: unknown): string {
+  const s = str(v);
+  if (!s || !TIME.test(s)) throw new InputError("uhrzeit: HH:MM (Wiener Zeit)");
+  return s.padStart(5, "0");
+}
+
+async function areaId(v: unknown): Promise<string | null> {
+  const s = str(v)?.toLowerCase();
+  if (!s) return null;
+  const { data } = await db().from("areas").select("id, name");
+  const hit = (data ?? []).find((x) => x.id.toLowerCase() === s || String(x.name).toLowerCase() === s);
+  if (!hit) throw new InputError(`bereich: einer von ${(data ?? []).map((x) => x.id).join(", ")}`);
+  return hit.id;
+}
+
+function attendeeIds(people: Person[], v: unknown, ctx: Ctx): string[] {
+  const s = str(v);
+  if (!s) return [];
+  if (s.toLowerCase() === "alle" || s.toLowerCase() === "team") return people.map((p) => p.id);
+  return [...new Set(s.split(",").map((x) => personId(people, x, ctx)).filter((x): x is string => !!x))];
+}
+
+async function findMeeting(v: unknown, ctx: Ctx): Promise<MeetingRow> {
+  const id = str(v);
+  if (!id) throw new InputError("id fehlt");
+  const { data } = await db().from("meetings").select(MEETING_FIELDS).eq("id", id).maybeSingle();
+  if (!data || !visibleMeeting(data, ctx)) throw new InputError(`Termin ${id} nicht gefunden (termine_lesen)`);
+  return data as MeetingRow;
+}
+
+function meetingOut(m: MeetingRow, people: Person[], orgs: Org[]) {
+  const p = viennaParts(m.starts_at);
+  return {
+    id: m.id,
+    titel: m.title,
+    datum: p.date,
+    uhrzeit: p.time,
+    dauer_min: m.duration_min,
+    ort: m.location,
+    link: m.meet_url,
+    bereich: m.area_id,
+    firma: orgs.find((o) => o.id === m.organization_id)?.name ?? null,
+    teilnehmer: m.attendees.map((id) => nameOf(people, id)),
+    ziele: m.goals || null,
+    agenda: m.agenda || null,
+    notizen: m.notes || null,
+    nur_fuer_mich: !!m.private_for,
+    im_tool: `${APP_URL}/termine?termin=${m.id}`,
+  };
+}
+
+const MEETING_INPUT = {
+  titel: P.text("Titel"),
+  datum: P.date("Datum"),
+  uhrzeit: P.text("Beginn HH:MM, Wiener Zeit"),
+  dauer_min: P.text("Dauer in Minuten (Standard 60)"),
+  ort: P.text("Ort"),
+  link: P.text("Video-Link (Meet, Teams, Zoom)"),
+  bereich: P.text("Bereich: partner, sponsoren, venue, marketing, jury, teilnehmer, event"),
+  firma: { ...FIRMA, description: "Firma aus der Pipeline (Partner-Call)" },
+  teilnehmer: P.text("Team-Mitglieder mit Komma, z. B. „Maxi S, Maxi D“, oder „alle“"),
+  ziele: P.text("Ziele (Markdown)"),
+  agenda: P.text("Agenda (Markdown)"),
+  notizen: P.text("Notizen (Markdown)"),
+};
+
+const meetingTools: Tool[] = [
+  {
+    name: "termine_lesen",
+    description: "Termine in einem Zeitraum (Standard: heute bis in 30 Tagen), mit Teilnehmern, Firma, Zielen und Agenda.",
+    inputSchema: { type: "object", properties: { von: P.date("ab"), bis: P.date("bis") } },
+    annotations: { readOnlyHint: true },
+    run: async (a, ctx) => {
+      const today = todayInVienna();
+      const von = date(a.von, "von") ?? today;
+      const bis = date(a.bis, "bis") ?? shiftFollowUp(null, today, 30);
+      const [people, orgs, res] = await Promise.all([
+        loadPeople(),
+        allOrgs(),
+        db().from("meetings").select(MEETING_FIELDS).gte("starts_at", fromVienna(von, "00:00")).lte("starts_at", fromVienna(bis, "23:59")).order("starts_at"),
+      ]);
+      if (res.error) throw res.error;
+      return ((res.data ?? []) as MeetingRow[]).filter((m) => visibleMeeting(m, ctx)).map((m) => meetingOut(m, people, orgs));
+    },
+  },
+  {
+    name: "termin_anlegen",
+    description: "Termin anlegen (Call, Meeting, Deadline-Termin). Datum + Uhrzeit in Wiener Zeit. Teilnehmer bekommen einen Hinweis in der Inbox; der Termin landet auch in ihrem Google-Kalender „hack-vienna HQ“.",
+    inputSchema: { type: "object", properties: { ...MEETING_INPUT, nur_fuer_mich: P.pick(["ja", "nein"], "privat, nur ich sehe ihn") }, required: ["titel", "datum", "uhrzeit"] },
+    run: async (a, ctx) => {
+      const title = str(a.titel);
+      if (!title) throw new InputError("titel fehlt");
+      const d = date(a.datum, "datum");
+      if (!d) throw new InputError("datum fehlt");
+      const people = await loadPeople();
+      const dur = a.dauer_min !== undefined ? Number(a.dauer_min) : 60;
+      if (!Number.isInteger(dur) || dur < 5 || dur > 1440) throw new InputError("dauer_min: 5 bis 1440");
+      const priv = str(a.nur_fuer_mich) === "ja";
+      const org = a.firma && !priv ? await findOrg(a.firma) : null;
+      const row = {
+        title,
+        starts_at: fromVienna(d, time(a.uhrzeit)),
+        duration_min: dur,
+        location: str(a.ort) || null,
+        meet_url: str(a.link) || null,
+        area_id: await areaId(a.bereich),
+        organization_id: org?.id ?? null,
+        attendees: priv ? [] : attendeeIds(people, a.teilnehmer, ctx),
+        goals: str(a.ziele) ?? "",
+        agenda: str(a.agenda) ?? "",
+        notes: str(a.notizen) ?? "",
+        private_for: priv ? ctx.me.id : null,
+        created_by: ctx.me.id,
+      };
+      const { data, error } = await db().from("meetings").insert(row).select(MEETING_FIELDS).single();
+      if (error) throw error;
+      if (!priv) {
+        await log("meeting", data.id, ctx, "created");
+        for (const p of row.attendees) await notifyAssignment("meeting", data.id, ctx, p);
+        if (org) await log("organization", org.id, ctx, "meeting_linked", { meeting_id: data.id, title, starts_at: row.starts_at });
+      }
+      return { angelegt: meetingOut(data as MeetingRow, people, org ? [org] : []) };
+    },
+  },
+  {
+    name: "termin_aendern",
+    description: "Termin ändern (verschieben, Teilnehmer, Ort, Ziele, Agenda, Notizen, Firma). Nur übergebene Felder ändern sich; Datum oder Uhrzeit allein verschiebt den Termin.",
+    inputSchema: { type: "object", properties: { id: P.text("id des Termins (termine_lesen)"), ...MEETING_INPUT }, required: ["id"] },
+    run: async (a, ctx) => {
+      const m = await findMeeting(a.id, ctx);
+      const people = await loadPeople();
+      const patch: Record<string, unknown> = {};
+      if (a.titel !== undefined) patch.title = str(a.titel) || m.title;
+      if (a.datum !== undefined || a.uhrzeit !== undefined) {
+        const now = viennaParts(m.starts_at);
+        const d = a.datum !== undefined ? date(a.datum, "datum") : now.date;
+        if (!d) throw new InputError("datum darf nicht leer sein");
+        patch.starts_at = fromVienna(d, a.uhrzeit !== undefined ? time(a.uhrzeit) : now.time);
+      }
+      if (a.dauer_min !== undefined) {
+        const dur = Number(a.dauer_min);
+        if (!Number.isInteger(dur) || dur < 5 || dur > 1440) throw new InputError("dauer_min: 5 bis 1440");
+        patch.duration_min = dur;
+      }
+      if (a.ort !== undefined) patch.location = str(a.ort) || null;
+      if (a.link !== undefined) patch.meet_url = str(a.link) || null;
+      if (a.bereich !== undefined) patch.area_id = await areaId(a.bereich);
+      if (a.firma !== undefined) patch.organization_id = str(a.firma) ? (await findOrg(a.firma)).id : null;
+      if (a.teilnehmer !== undefined && !m.private_for) patch.attendees = attendeeIds(people, a.teilnehmer, ctx);
+      if (a.ziele !== undefined) patch.goals = str(a.ziele) ?? "";
+      if (a.agenda !== undefined) patch.agenda = str(a.agenda) ?? "";
+      if (a.notizen !== undefined) patch.notes = str(a.notizen) ?? "";
+      const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify((m as Record<string, unknown>)[k] ?? null) !== JSON.stringify(v ?? null));
+      if (!changed.length) return { termin: m.title, geaendert: "nichts" };
+      const { data, error } = await db().from("meetings").update(Object.fromEntries(changed)).eq("id", m.id).select(MEETING_FIELDS).single();
+      if (error) throw error;
+      if (!m.private_for) {
+        for (const [k] of changed) await log("meeting", m.id, ctx, "updated", { field: k });
+        const added = ((patch.attendees as string[] | undefined) ?? []).filter((p) => !m.attendees.includes(p));
+        for (const p of added) await notifyAssignment("meeting", m.id, ctx, p);
+      }
+      return { geaendert: changed.map(([k]) => k), termin: meetingOut(data as MeetingRow, people, await allOrgs()) };
+    },
+  },
+  {
+    name: "termin_loeschen",
+    description: "Termin endgültig löschen (verschwindet auch aus den Google-Kalendern).",
+    inputSchema: { type: "object", properties: { id: P.text("id des Termins") }, required: ["id"] },
+    annotations: { destructiveHint: true },
+    run: async (a, ctx) => {
+      const m = await findMeeting(a.id, ctx);
+      const { error } = await db().from("meetings").delete().eq("id", m.id);
+      if (error) throw error;
+      if (!m.private_for) await log("meeting", m.id, ctx, "deleted", { title: m.title, starts_at: m.starts_at });
+      return { geloescht: m.title, wann: fmtWhen(m.starts_at) };
+    },
+  },
+];
+
+// ------------------------------------------------------------------ Meilensteine (Roadmap)
+
+type MilestoneRow = { id: string; parent_id: string | null; title: string; description: string | null; start_date: string | null; due_date: string; baseline_due: string | null; area_id: string; status: string; sort: number };
+const MS_FIELDS = "id, parent_id, title, description, start_date, due_date, baseline_due, area_id, status, sort";
+const MS_STATUS = ["offen", "laeuft", "erledigt", "verzoegert"];
+
+async function allMilestones(): Promise<MilestoneRow[]> {
+  const { data, error } = await db().from("milestones").select(MS_FIELDS).order("due_date").order("sort");
+  if (error) throw error;
+  return (data ?? []) as MilestoneRow[];
+}
+
+/** Wie nextMilestoneId in use-milestones.ts: M<n> bzw. M<n>.<k>; Nummern gelöschter Meilensteine (Verlauf) bleiben vergeben. */
+async function nextMsId(list: MilestoneRow[], parentId: string | null) {
+  const { data } = await db().from("activity").select("target_id").eq("target_type", "milestone");
+  const ids = [...list.map((m) => m.id), ...(data ?? []).map((x) => String(x.target_id))];
+  const nums = (re: RegExp) => ids.map((id) => id.match(re)?.[1]).filter((x): x is string => !!x).map(Number);
+  if (!parentId) return `M${Math.max(0, ...nums(/^M(\d+)$/)) + 1}`;
+  const esc = parentId.replace(".", "\\.");
+  return `${parentId}.${Math.max(0, ...nums(new RegExp(`^${esc}\\.(\\d+)$`))) + 1}`;
+}
+
+const msOut = (m: MilestoneRow) => ({ id: m.id, unter: m.parent_id, titel: m.title, beschreibung: m.description, beginn: m.start_date, faellig: m.due_date, urspruenglich: m.baseline_due, bereich: m.area_id, status: m.status });
+
+const milestoneTools: Tool[] = [
+  {
+    name: "meilensteine_lesen",
+    description: "Alle Meilensteine der Roadmap mit Unterpunkten, Status (offen, laeuft, erledigt, verzoegert), Fälligkeit und Bereich. Mit offen_nur = ja nur nicht erledigte.",
+    inputSchema: { type: "object", properties: { offen_nur: P.pick(["ja", "nein"], "nur nicht erledigte") } },
+    annotations: { readOnlyHint: true },
+    run: async (a) => {
+      let list = await allMilestones();
+      if (str(a.offen_nur) === "ja") list = list.filter((m) => m.status !== "erledigt");
+      return list.map(msOut);
+    },
+  },
+  {
+    name: "meilenstein_anlegen",
+    description: "Neuen Meilenstein oder Unterpunkt (unter = z. B. M4) anlegen. Die Nummer vergibt das Tool.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        titel: P.text("Titel"),
+        faellig: P.date("fällig am"),
+        bereich: P.text("Bereich: partner, sponsoren, venue, marketing, jury, teilnehmer, event"),
+        unter: P.text("optional: Nummer des Hauptmeilensteins für einen Unterpunkt"),
+        beschreibung: P.text("optional"),
+        beginn: P.date("optional: Beginn bei Zeiträumen"),
+      },
+      required: ["titel", "faellig", "bereich"],
+    },
+    run: async (a, ctx) => {
+      const title = str(a.titel);
+      if (!title) throw new InputError("titel fehlt");
+      const due = date(a.faellig, "faellig");
+      if (!due) throw new InputError("faellig fehlt");
+      const area = await areaId(a.bereich);
+      if (!area) throw new InputError("bereich fehlt");
+      const list = await allMilestones();
+      const parent = str(a.unter) || null;
+      if (parent && !list.some((m) => m.id === parent && !m.parent_id)) throw new InputError(`unter: Hauptmeilenstein ${parent} nicht gefunden`);
+      for (let i = 0; i < 3; i++) {
+        const id = await nextMsId(list, parent);
+        const row = { id, parent_id: parent, title, description: str(a.beschreibung) || null, start_date: date(a.beginn, "beginn") ?? null, due_date: due, baseline_due: due, area_id: area, status: "offen", sort: list.filter((m) => m.parent_id === parent).length };
+        const { error } = await db().from("milestones").insert(row);
+        if (!error) {
+          await log("milestone", id, ctx, "created");
+          if (parent) await log("milestone", parent, ctx, "sub_created", { id, title });
+          return { angelegt: msOut(row as MilestoneRow), link: `${APP_URL}/roadmap` };
+        }
+        if (error.code !== "23505") throw error;
+        list.push({ id } as MilestoneRow);
+      }
+      throw new Error("Nummer belegt");
+    },
+  },
+  {
+    name: "meilenstein_aendern",
+    description: "Meilenstein ändern: Titel, Beschreibung, Fällig, Beginn, Bereich oder Status (offen, laeuft, erledigt, verzoegert).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: P.text("Nummer, z. B. M4.1"),
+        titel: P.text("neuer Titel"),
+        beschreibung: P.text("neue Beschreibung; leer = entfernen"),
+        faellig: P.date("fällig am"),
+        beginn: P.date("Beginn"),
+        bereich: P.text("Bereich"),
+        status: P.pick(MS_STATUS, "Status"),
+      },
+      required: ["id"],
+    },
+    run: async (a, ctx) => {
+      const id = str(a.id);
+      const m = (await allMilestones()).find((x) => x.id === id);
+      if (!m) throw new InputError(`Meilenstein ${id} nicht gefunden (meilensteine_lesen)`);
+      const patch: Record<string, unknown> = {};
+      if (a.titel !== undefined) {
+        if (!str(a.titel)) throw new InputError("titel darf nicht leer sein");
+        patch.title = str(a.titel);
+      }
+      if (a.beschreibung !== undefined) patch.description = str(a.beschreibung) || null;
+      if (a.faellig !== undefined) {
+        const d = date(a.faellig, "faellig");
+        if (!d) throw new InputError("faellig darf nicht leer sein");
+        patch.due_date = d;
+      }
+      if (a.beginn !== undefined) patch.start_date = date(a.beginn, "beginn");
+      if (a.bereich !== undefined) patch.area_id = (await areaId(a.bereich)) ?? m.area_id;
+      const extra: Record<string, unknown> = {};
+      if (a.status !== undefined) {
+        const s = str(a.status) ?? "";
+        if (!MS_STATUS.includes(s)) throw new InputError(`status: ${MS_STATUS.join(", ")}`);
+        patch.status = s;
+        if (s !== m.status) extra.done_at = s === "erledigt" ? new Date().toISOString() : null;
+      }
+      const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify((m as Record<string, unknown>)[k] ?? null) !== JSON.stringify(v ?? null));
+      if (!changed.length) return { meilenstein: m.id, geaendert: "nichts" };
+      const { error } = await db().from("milestones").update({ ...Object.fromEntries(changed), ...extra }).eq("id", m.id);
+      if (error) throw error;
+      for (const [k, v] of changed) {
+        if (k === "status") await log("milestone", m.id, ctx, "status_changed", { from: m.status, to: v });
+        else await log("milestone", m.id, ctx, "updated", { field: k, from: (m as Record<string, unknown>)[k] ?? null, to: v ?? null });
+      }
+      return { meilenstein: m.id, titel: (patch.title as string) ?? m.title, geaendert: changed.map(([k]) => k) };
+    },
+  },
+  {
+    name: "meilenstein_loeschen",
+    description: "Meilenstein löschen. Ein Hauptmeilenstein mit Unterpunkten nur mit mit_unterpunkten = ja. Aufgaben daran verlieren nur die Verknüpfung.",
+    inputSchema: { type: "object", properties: { id: P.text("Nummer, z. B. M3.2"), mit_unterpunkten: P.pick(["ja", "nein"], "Unterpunkte mitlöschen") }, required: ["id"] },
+    annotations: { destructiveHint: true },
+    run: async (a, ctx) => {
+      const id = str(a.id);
+      const list = await allMilestones();
+      const m = list.find((x) => x.id === id);
+      if (!m) throw new InputError(`Meilenstein ${id} nicht gefunden`);
+      const subs = list.filter((x) => x.parent_id === m.id);
+      if (subs.length && str(a.mit_unterpunkten) !== "ja") throw new InputError(`${m.id} hat Unterpunkte (${subs.map((s) => s.id).join(", ")}). Mit mit_unterpunkten = ja alle löschen.`);
+      const { error } = await db().from("milestones").delete().eq("id", m.id);
+      if (error) throw error;
+      await log("milestone", m.id, ctx, "deleted", { title: m.title, subs: subs.map((s) => s.id) });
+      if (m.parent_id) await log("milestone", m.parent_id, ctx, "sub_deleted", { id: m.id, title: m.title });
+      return { geloescht: [m.id, ...subs.map((s) => s.id)] };
+    },
+  },
+];
+
+export const TOOLS: Tool[] = [...read, ...write, ...meetingTools, ...milestoneTools];

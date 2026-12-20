@@ -19,6 +19,6 @@ Ein Schlüssel je Ort. Verloren oder geteilt: im Profil **Widerrufen**, neuen an
 ## Werkzeuge
 | Lesen | Schreiben |
 |---|---|
-| `ueberblick`, `firmen_suchen`, `firma_lesen`, `suchen` | `firma_aendern` (inkl. `notiz_anhaengen`), `stufe_aendern` (nur Recherche, Kontaktiert, Im Gespräch), `firma_anlegen`, `kommentar_schreiben`, `aufgabe_anlegen`, `aufgabe_erledigen` |
+| `ueberblick`, `firmen_suchen`, `firma_lesen`, `suchen`, `termine_lesen`, `meilensteine_lesen` | `firma_anlegen`, `firma_aendern` (inkl. `notiz_anhaengen`, Typ, Betrag), `firma_loeschen`, `stufe_aendern` (alle Stufen, mit Standard-Aufgaben wie in der App), `kommentar_schreiben`, `aufgabe_anlegen`, `aufgabe_aendern`, `aufgabe_erledigen`, `aufgabe_loeschen`, `termin_anlegen`, `termin_aendern`, `termin_loeschen`, `meilenstein_anlegen`, `meilenstein_aendern`, `meilenstein_loeschen` |
 
-**Bewusst nicht:** löschen, Zugesagt/Fix/Abgesagt (dort hängen Standard-Aufgaben dran, nur in der App), Mails senden.
+**Seit 20.12. (Maxi: „soll alles können und dürfen“):** Der Agent darf alles, was das Team in der App darf. Stufenwechsel laufen über dieselben Helfer wie `changeStage` (`lib/standard-tasks.ts` mit Server-Client). Mails an Externe sendet das Tool nicht.
